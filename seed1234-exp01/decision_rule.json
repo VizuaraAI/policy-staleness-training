@@ -1,0 +1,69 @@
+{
+  "experiment": "Topic 10 Exp01: does fixed data reduce policy lag or only dilute the stale gradient, 124M model, one A100",
+  "written": "2026-11-06, before any run of this experiment, before any output existed",
+  "source": "literature-review.md section 6. Gates G0, G1, G2 and the kill rule are taken from there; this file fixes what the review left open.",
+  "approval_note": "The review says the gates are to be fixed with Dr. Raj. He was not reached for this background run. The coordinator asked for this file to be written and hashed before results; Dr. Raj has not reviewed it.",
+  "arms": {
+    "A": {"publish_interval": 1, "strict": true, "midtraining_rows_per_update": 16, "role": "fresh reference, recipe settings"},
+    "B": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 16, "role": "stale, best public share"},
+    "C": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 64, "role": "stale, larger share"}
+  },
+  "common": {"seed": 1234, "updates": 300, "learning_rate": 1e-05, "puzzles": "Base", "layout": "colocated1", "weights": "controlled/mixed-2.14B", "run_order": ["B", "C", "probe", "A", "eval"]},
+  "settings_the_review_did_not_state_but_the_code_requires": {
+    "save_interval": "Arms B and C use UNIFIED_SAVE_INTERVAL=64. The recipe value of 50 would publish a policy at every save, so the true interval would not be 64.",
+    "milestones": "UNIFIED_EVAL_MILESTONE_INTERVAL=0. A milestone also publishes. Weights for the evaluation and the probe are written outside policies/ by the patch.",
+    "age_filter": "Arms B and C use UNIFIED_MAX_POLICY_AGE_STEPS=0. The recipe value of 1 outside strict mode would shrink the pool to the newest round and repeat its rows inside a batch.",
+    "pacing": "In arms B and C the trainer waits for 4 new generator rounds (512 rows) before each update and rescans only then. Without this the code lets a non-strict trainer run ahead of the generator and reuse rows, which is the failure G0 guards against. Arm A keeps the recipe and is not paced.",
+    "validation": "UNIFIED_EVAL_INTERVAL=0. Held-out loss is computed afterwards from the saved weights."
+  },
+  "definitions": {
+    "age": "trainer step before the update minus the policy version of the consumed RL row, logged for every row of every update",
+    "reuse": "RL rows consumed divided by distinct RL rows consumed, per arm",
+    "lag_kl_token": "sum over response tokens of KL(generating policy || current pre-update policy), full vocabulary, divided by the number of response tokens; all consumed rows at each measurement",
+    "lag_measurement_points": "updates with zero-based pre-update step s where (s+1) mod 16 = 0",
+    "publish_cycle": "cycle j covers steps 64j to 64j+63. Only complete cycles count; with 300 updates that is cycles 0 to 3, measurement points 15 to 255",
+    "lag_kl_per_cycle_L": "mean over the measurement points of complete cycles of lag_kl_token",
+    "ess": "(sum w)^2 / (N sum w^2) with w = exp(sum over response tokens of log current(token) - log generating(token)), per batch of 512 rows",
+    "gradient": "RL gradient at the current weights, sum of -w log pi over response tokens divided by response tokens, batch of 512 rows",
+    "cos_k": "cosine between the mean of 8 batches from the policy k updates old and a mean of 8 fresh batches; the two fresh sets A and B each give one, and cos_k is their average",
+    "noise_floor": "cosine between the fresh means A and B",
+    "bootstrap": "10000 resamples, seed 20261106, percentile 95% interval, prompts resampled with replacement within each batch or measurement point. It covers row and prompt sampling only. There is one seed, so it does not cover run to run variation."
+  },
+  "gates": {
+    "G0": {
+      "age_bounds_used": [28, 96],
+      "age_bounds_written_in_review": [32, 96],
+      "age_note": "An amendment made before any output. The review asks for a median age from 32 to 96. An interval of 64 over 300 updates gives ages near uniform on 1 to 64 with the first 43 ages over-represented, so the median is about 30 by arithmetic, and the gate as written would fail by construction with nothing wrong. The arm counts as measured with a median of 28 to 96. RESULTS.md reports both readings.",
+      "reuse_max": 1.2,
+      "noise_floor_min": 0.3,
+      "consequence": "An arm that fails age or reuse is reported as unmeasured and G2 is UNMEASURED. A noise floor under 0.3 at a probe point makes the cosine at that point unmeasured; if both points fail, the cosine branch of G1 cannot pass. KL and ESS do not depend on the noise floor."
+    },
+    "G1": {
+      "pooled_over": "probe updates 150 and 300 of arm B",
+      "part_a": "lag_kl_token at k=64 minus at k=1, 95% bootstrap interval lower bound above zero",
+      "part_b_either": ["mean over probe points of cos_64 is below the mean over probe points of noise_floor, using points where the noise floor passes", "mean ESS over the k=64 batches is below 0.5"],
+      "pass": "part_a and part_b",
+      "if_fail": "S times learning rate of 6.4e-4 is inside the safe region; week 2 extends to an interval of 256 or a higher learning rate before any sweep. The kill rule needs that follow-up and is not decided here."
+    },
+    "G2": {
+      "statistic": "R = 1 - L_C / L_B",
+      "pass": "R >= 0.20 and 95% bootstrap lower bound of R above zero",
+      "minimum_data": "at least 2 complete cycles in both arms, else UNMEASURED",
+      "if_fail": "RQ2 is restated as: does fixed data only dilute? The paper keeps its surface and drops the stabilizer claim."
+    }
+  },
+  "outcome_labels": {
+    "UNMEASURED": "G0 fails for arm B or C on age or reuse",
+    "SLOWS_DRIFT": "G1 pass and G2 pass",
+    "ONLY_DILUTES": "G1 pass and G2 fail",
+    "STALENESS_NOT_VISIBLE": "G1 fail. G2 is still reported but supports no claim"
+  },
+  "reported_not_gated": {
+    "P1": "log-log slope of lag KL against k over k = 1, 4, 16, 64, and R squared of a line through the origin",
+    "P2": "fixed-data share of the gradient norm against its token share at 0, 3.1, 6.25, 12.5 and 25 percent",
+    "P3": "same as G2",
+    "learning": "pass@1 and pass@16 on the first 256 Base test questions at updates 150 and 300 with 32 samples per question, and held-out midtraining loss on 256 rows the runs did not draw"
+  },
+  "stops": {"hard_usd": 14.54, "gpu_hours": 5.0, "guard_stop_usd": 14.0, "per_arm_gpu_seconds": 4800, "if_slower_than_planned": "fewer updates in all arms, the same number, at least 128, and the probe points move to half and end; reported as a departure"},
+  "fallbacks_fixed_in_advance": "If the budget cannot cover everything, drop arm A's updates first, then evaluation samples. The probe keeps its ratio of 16 fresh to 8 stale batches per k, reduced evenly if time requires, and any reduction is reported."
+}

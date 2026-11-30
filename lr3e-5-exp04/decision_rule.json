@@ -1,0 +1,130 @@
+{
+  "experiment": "Topic 10 Exp04: arms B and C of Exp03 at learning rate 3e-5 instead of 1e-5, seed 7777, to update 128, with resume points on a Modal volume so a preemption or a timeout does not end an arm",
+  "written": "2026-11-20, 00:15 IST, before any Modal function of this experiment ran and before any output of it existed",
+  "source": "exp03-third-seed/RESULTS.md (its Next test: the same question at a second learning rate, arms B and C at 3e-5, seed 7777 settings, to update 128, same held-out bar and successive-policy KL rule, resume points on the volume, about $5), exp03-third-seed/decision_rule.json and amendment 1, exp02-second-seed/RESULTS.md, exp01/RESULTS.md, and the coordinator's brief of 19 Nov 2026 (no reframing, keep testing the same question; keep the 124M model).",
+  "approval_note": "Written by the background agent. Dr. Raj has not reviewed this file.",
+
+  "question": "The same as Exp01 to Exp03: does a larger share of fixed data reduce policy drift under staleness, or does it only dilute the stale gradient? Three seeds at 1e-5 found that arm B (16 fixed rows per update) forgets held-out text and arm C (64) does not, and that fixed data does not slow drift. At 1e-5 drift is small, about 0.004 nats per token per 64-update cycle. This experiment asks whether both findings hold when the policy moves faster, at 3e-5.",
+
+  "what_changes_from_exp03": {
+    "learning_rate": "UNIFIED_LR=3e-5 (Exp03: 1e-5 from common.env). Nothing else in the recipe changes.",
+    "length": "128 updates, the like-for-like point of all three earlier seeds. Exp03 planned 300.",
+    "resume": "The trainer also saves a resumable (weights, optimizer) pair at updates 32 and 96 (UNIFIED_SAVE_INTERVAL=32); updates 64 and 128 are saved and published as in Exp03 (UNIFIED_PUBLISH_INTERVAL=64). A one-line generator patch (UNIFIED_GEN_VERSION_MULTIPLE=64) makes the generator ignore policies whose update is not a multiple of 64, so the pairs at 32 and 96 are never sampled from: generators still see a new policy only every 64 updates, as in Exp03. The only cost to the design is the synchronous save at 32 and 96 (a few seconds inside the trainer's wait for its generator).",
+    "snapshots": "weights at 32, 64, 96 and 128 (Exp03: 64 to 300). 32 and 96 are reported only."
+  },
+
+  "resume_design": {
+    "resume_point": "At the start of the update after each save (updates 33, 65, 97), the trainer hook writes a request with the list of finalized round directories the trainer can see, its per-row use counts, and its pacing counter. A thread in the Modal function copies to volume irb10-exp02 under exp04/<mode>/arms/<arm>/resume/: the (weights, optimizer) pair of that save, the latest published policy, every listed round (rounds are immutable once published; each attempt writes new rounds to its own folder), the generator's progress cursor set to the last listed round, the run directory's launch and mix-state files, and the hook state. COMPLETE is written last; only points with COMPLETE are used. The two newest points are kept.",
+    "resume": "Every call of the arm function first looks for the newest COMPLETE point of its arm. If one exists it rebuilds the run directory from it and starts the repository's own resume (RESUME=1: the trainer reloads weights and Adam state from trainer_hf/latest_step.txt; the anchor rows, the batch sampling and the learning-rate schedule are functions of the update index, so they continue exactly). The hook restores the use counts and lets the first update proceed on the restored newest round, which is the round the unbroken run used for that update. The generator waits (UNIFIED_GEN_HOLD_FILE) until that first update has taken its rows, then continues from the next batch with the newest published policy. Rollouts generated after the resume are new samples of the same policy, not copies of the lost ones.",
+    "deadline_point": "A call that reaches its own time cap stops the trainer at the repository's deadline, which saves a resumable pair at the current update; the function then writes a resume point from that pair and the hook's state after that update (written after every update), and returns without its done marker. So running out of a call's time never ends an arm: the relaunch continues from that update.",
+    "relaunch": "Every function has retries=0 and an explicit timeout. If Modal restarts an input after a preemption, the restarted call resumes from the newest point. If a call ends without its done marker (preempted, timed out, stopped at its own cap, failed), the local controller relaunches it, at most 3 times per arm, and it resumes from the newest point. Each start writes an attempt record into the cost ledger with its cause (first, modal_restart, controller_relaunch) and its resume update; relaunches are counted from these records and reported. A call refuses to start while another attempt of the same arm has written a lease in the last 150 s.",
+    "logs": "Update and lag logs on the volume are appended by every attempt with its attempt number as the segment; the analysis keeps, for every update index, the record of the latest segment. Rows and rounds of a dead segment past its resume point are discarded.",
+    "post_training": "Held-out passes and successive-policy KL run after training in the same call. Each result file is skipped if it exists, so a relaunch after training only does what is missing."
+  },
+
+  "smoke": {
+    "what": "One arm (C settings, LR 3e-5, seed 7777) for 8 updates with saves and publishes every 4 updates and resume points every 4. Attempt 1 stops itself after update index 5 is logged and the point at 4 is COMPLETE (a simulated preemption: the trainer and generator are killed, the call returns without its done marker). The local controller relaunches it (counted), and attempt 2 resumes from 4 in a fresh container and runs to 8. Snapshots at 5 in both attempts. Attempt 2 then runs the held-out pass on init and update 8 and one successive-policy KL pair (0, 4), to exercise the post-training code.",
+    "check": {
+      "compare": "the first update after the resume (update index 4, weights after it = step 5) in attempt 2 against the same update in attempt 1, which ran through the point without stopping",
+      "C1_same_rows": "the RL row ids and fixed-row ids consumed at update index 4 are identical",
+      "C2_loss": "|loss_2 - loss_1| <= 0.005 x |loss_1| (0.5%; the loss varies by about 20 to 30% from one update to the next, so this only passes with the same weights and the same rows)",
+      "C3_grad_norm": "|g_2 - g_1| <= 0.01 x g_1",
+      "C4_optimizer": "||w_2(5) - w_1(5)|| / ||w_1(5) - w(4)|| <= 0.05 over all parameters, where w(4) is the resume point's weights. A restart with fresh Adam state moves the weights by a step of a different size and direction and fails this by a wide margin.",
+      "PASS": "C1 to C4 all hold. The loss and grad norm of update index 5 are reported, not gated, since its rollouts are new samples.",
+      "if_fail": "The full run is not launched. One corrected smoke may run under a hashed amendment if the money allows; otherwise the run stops and the report says why."
+    },
+    "projection": "P = smoke ledger + 2 x 0.0007064 USD/s x (startup + 128 x spu + 150 s), where startup is attempt 1's seconds from call start to its first update and spu is the larger of attempt 1's median seconds between consecutive updates and Exp03's measured 25.45 s.",
+    "cut_rule": "The plan is one seed (7777), the number Exp03 ran. A second seed (about $5 more) does not fit the $8.00 stop, so no seed is added. If P > 6.00, seeds would be reduced first; with one seed there is nothing to reduce, so the snapshots at 32 and 96 and their held-out passes are dropped, and if P is still over 6.00 the full run is not launched and the report says so."
+  },
+
+  "arms": {
+    "B": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 16},
+    "C": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 64}
+  },
+  "common": {
+    "updates": 128,
+    "learning_rate": 3e-05,
+    "puzzles": "Base",
+    "layout": "colocated1",
+    "weights": "controlled/mixed-2.14B, the same revision and checksum as exp01, read from volume irb10-exp01",
+    "settings_kept_from_exp03": "UNIFIED_CHUNK=32, UNIFIED_RECENCY_WINDOW=1, trainer waits for 1 new round of 512 rows (EXP01_PACE_ROUNDS=1), UNIFIED_PUBLISH_INTERVAL=64, UNIFIED_EVAL_MILESTONE_INTERVAL=0, UNIFIED_MAX_POLICY_AGE_STEPS=0, UNIFIED_STRICT_POLICY_AGE=0, UNIFIED_EVAL_INTERVAL=0, lag measured every 16 updates, UNIFIED_SPLIT_SEED=UNIFIED_GEN_SEED=UNIFIED_PROMPT_SEED=7777",
+    "run_mode": "B and C run at the same time, each on one A100-40GB (the GPU of Exp03), deployed as app irb10-exp04 and spawned."
+  },
+
+  "heldout": {
+    "rows": "H = the 256 rows of exp01's held-out set minus every row either arm consumed as fixed data, by the logged ids. With the same trainer seed as Exp03, the fixed rows through update 128 are the same as Exp03's (B 3 and C 6 of the 256 by the permutation; union 6).",
+    "minimum_rows": 240,
+    "per_row": "Exp03's forward, unchanged (float32 weights, bfloat16 autocast, micro-batches of 8 grouped by length, response-token normalisation, full vocabulary).",
+    "change": "Delta_X(u) = L(X at u) / L(init) - 1, L = sum of nats over H / sum of tokens over H.",
+    "statistic": "D(u) = Delta_B(u) - Delta_C(u).",
+    "bootstrap": "10,000 resamples of the rows of H with replacement, paired across init, B and C and across updates, seed 20261119, percentile 95% interval. Row sampling only.",
+    "primary_update": 128,
+    "threshold": "1.0 percentage point (0.010), the bar of Exp02 and Exp03, unchanged.",
+    "labels": {
+      "REPLICATES": "D(128) >= 0.010 and its 95% lower bound > 0: the gap Exp03 found (D 2.5 points, 1.4 to 3.6) also appears at 3e-5",
+      "DOES_NOT_REPLICATE": "the 95% upper bound of D(128) < 0.010",
+      "UNDECIDED": "anything else with G0 passed",
+      "UNMEASURED": "G0 fails, H keeps fewer than 240 rows, or either arm has no weights at 128"
+    },
+    "size_against_exp03": {
+      "reported_label": "LARGER_THAN_EXP03 if the 95% lower bound of D(128) > 0.036 (Exp03's upper bound); SMALLER_THAN_EXP03 if the 95% upper bound < 0.014 (Exp03's lower bound); OVERLAPS_EXP03 otherwise.",
+      "difference": "D_3e-5(128) - D_1e-5(128) on the common H, Exp03's per-row files, same resampled rows for both, reported with its interval. Not gated."
+    }
+  },
+
+  "drift": {
+    "measure": "As Exp03: K_X(j) = KL(pi_{64j} || pi_{64(j+1)}) per response token, full vocabulary, on the first 4 rounds (2,048 rows, 128 prompt groups) arm X's generator sampled from pi_{64j}; pi_0 is the starting checkpoint, pi_64 and pi_128 the snapshots. Float32 weights under bfloat16 autocast.",
+    "complete_pairs": "(0, 64) and (64, 128).",
+    "statistic": "K_X = mean of K_X(j) over the complete pairs both arms have. S = 1 - K_C / K_B.",
+    "bootstrap": "Prompt groups resampled with replacement within each pair and arm, 10,000 draws, seed 20261119, percentile 95% interval.",
+    "readability": {
+      "R1_pairs": "Both arms have both complete pairs. Otherwise UNMEASURED.",
+      "R2_rows": "Every pair used has at least 1,000 rows with response tokens.",
+      "R3_visible": "K_B >= 0.0008 nats per token, the Exp03 floor.",
+      "R4_consistent": "For each arm, the median over pairs of K_X(j) / (in-run lag KL at update 64j + 63 on rows from pi_{64j}) lies within 0.5 to 2.0.",
+      "if_unreadable": "If R2, R3 or R4 fails, the drift outcome is NOT_READABLE."
+    },
+    "labels": {
+      "SLOWS_DRIFT": "S >= 0.20 and its 95% lower bound > 0",
+      "DOES_NOT_SLOW_DRIFT": "the 95% upper bound of S < 0.20",
+      "UNDECIDED": "anything else with R1 to R4 passed",
+      "NOT_READABLE": "R2, R3 or R4 fails",
+      "UNMEASURED": "R1 fails, or G0 fails on updates, reuse or age"
+    },
+    "speed_check_reported": "K_B at 3e-5 divided by Exp03's K_B (0.00431 over the same two pairs). FASTER_DRIFT_REACHED if the ratio >= 1.5, otherwise DRIFT_NOT_MUCH_FASTER. Reported, not gated: it says whether this run tested the premise that drift is faster at 3e-5."
+  },
+
+  "gates": {
+    "G0": {
+      "updates": "each arm has a logged record for every update index 0 to 127 after keeping the latest segment",
+      "reuse_max": 1.2,
+      "age": "median age over updates 0 to 127 within 28 to 96",
+      "heldout_rows": "H keeps at least 240 rows",
+      "consequence": "If an arm fails updates, reuse or age, both outcomes are UNMEASURED. If H falls under 240 rows, the held-out outcome is UNMEASURED."
+    },
+    "resume_integrity_reported": "For every resumed segment: the resume update, that the first update after it consumed rows of the round named in the point, and the number of updates redone. Reported for every arm."
+  },
+
+  "reported_not_gated": [
+    "Delta_B and Delta_C at 32, 64, 96 and 128 with intervals, and D at each",
+    "K_B(j), K_C(j) and S per pair",
+    "the in-run lag KL by age and the Exp02 statistic R = 1 - L_C / L_B over the measurement points of cycles 0 and 1, with exp01's prompt bootstrap (seed 20261106)",
+    "a comparison table against Exp03 at update 128 (Delta_B, Delta_C, D, K_B, K_C, S)",
+    "rollout pass@1 over training from the generator's own rounds, mean train loss and grad norm by cycle",
+    "seconds per update, the generator wait, attempts and relaunches per arm, cost"
+  ],
+
+  "data_licence": "The 124M model's pretraining data is 75% ClimbMix (CC BY-NC 4.0) and 25% Dolmino (ODC-By), per the repository's NOTICE. This run does not download either dataset; it uses the pretrained weights (Apache-2.0 from their publisher) and the repository's Apache-2.0 puzzle data and demonstration rows, for training and evaluation inside this private study only, and redistributes nothing.",
+
+  "stops": {
+    "estimate_usd": "About 5.7: smoke about 0.6 (two short calls), and two arms of about 3,620 s each (125 s start-up, 128 updates at 25.5 to 26.5 s, 150 s of held-out and KL passes) at 0.0007064 USD per container second (A100-40GB, 4 CPU, 32 GiB; Exp03's ledger matched billing within 1%). A relaunch after a preemption costs about 0.15 USD of start-up plus at most 32 redone updates (about 0.60 USD).",
+    "hard_usd_billed": 8.0,
+    "in_app_limit_usd": 6.40,
+    "in_app_reserve_usd": 0.10,
+    "local_guard_usd": 7.20,
+    "per_call": "full: allowed time min(4,300 s, money left under the in-app limit), timeout 4,600 s; smoke: min(900 s, money left), timeout 1,100 s. The trainer's deadline is the allowed time minus 120 s to save and 240 s for the post-training passes (enough for 128 updates at up to about 29.8 s each in one call); a watchdog kills the trainer at the allowed time.",
+    "in_app_watchdog": "Every call mirrors its ledger entry into a Modal Dict (irb10-exp04-spend) each minute and reads the total of all exp04 calls; when the total reaches 6.30 (the 6.40 limit minus the 0.10 reserve) it stops the trainer and skips further work, and that arm is finished as it stands (an arm short of 128 makes the outcomes UNMEASURED). A call also refuses to start when the ledger leaves less than its minimum time (600 s full, 300 s smoke).",
+    "local_guard": "ctl.py guard reads every 2 minutes. It stops the app (modal app stop -y irb10-exp04) when max(ledger x 1.01, billed for irb10-exp04 today, plus yesterday after a UTC midnight) reaches 7.20, after 8 consecutive failed reads, and when every arm has its done marker and no call is running. A call whose state cannot be read is treated as unknown, never as finished, and is never relaunched on that read. The all-app day total is logged only.",
+    "topic": "Topic 10 had spent about 27.67 USD before this run; at the 8.00 stop it would be about 35.67, under the 40 cap."
+  }
+}

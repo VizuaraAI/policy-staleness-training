@@ -1,0 +1,97 @@
+{
+  "experiment": "Topic 10 Exp02: second seed of arms B and C (124M model, one A100 per arm), with a pre-registered held-out loss check",
+  "written": "2026-11-11, before any run of this experiment and before any output of it existed",
+  "source": "exp01/decision_rule.json and its three amendments, exp01/RESULTS.md, and the coordinator's brief of 11 Nov 2026 (Raj: no reframing, keep the 124M model).",
+  "approval_note": "Written by the background agent. Dr. Raj has not reviewed this file.",
+
+  "departure_from_the_request": {
+    "asked": "Arms B and C of a second seed, each run to the full 300 updates, under a hard stop of $7.",
+    "why_not_300": "Exp01 measured 24.2 s per update for B and 25.3 s for C on one A100 40 GB with 4 CPUs and 32 GiB, and its cost ledger matched Modal billing within 1% at $0.000706 per container second. 300 updates in both arms is about 15,000 container seconds, about $10.60, which breaks the $7 stop. The generator sets the pace (the trainer waited 10.5 s per update), and the generator runs vLLM with enforce_eager hard-coded, so no setting of this experiment makes it faster without changing the generator.",
+    "chosen": "160 updates per arm, the largest round number that fits the stop with a deadline margin. That is two complete publish cycles (the rule's minimum for G2) and the same update 128 at which exp01 measured held-out loss, plus update 160.",
+    "cost_plan": "Per-arm cap 4,750 s, so the worst case for both arms is 9,500 s, about $6.71, before billing rounding. Expected about $6.0."
+  },
+
+  "arms": {
+    "B": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 16},
+    "C": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 64}
+  },
+  "common": {
+    "updates": 160,
+    "learning_rate": 1e-05,
+    "puzzles": "Base",
+    "layout": "colocated1",
+    "weights": "controlled/mixed-2.14B, the same revision and checksum as exp01, copied from volume irb10-exp01",
+    "settings_kept_from_exp01_amendment_1": "UNIFIED_CHUNK=32, UNIFIED_RECENCY_WINDOW=1, trainer waits for 1 new round of 512 rows, UNIFIED_SAVE_INTERVAL=64, UNIFIED_EVAL_MILESTONE_INTERVAL=0, UNIFIED_MAX_POLICY_AGE_STEPS=0, UNIFIED_STRICT_POLICY_AGE=0, UNIFIED_EVAL_INTERVAL=0, lag measured every 16 updates",
+    "run_mode": "B and C run at the same time on two A100 40 GB containers, as in exp01."
+  },
+
+  "seed": {
+    "trainer": "UNIFIED_SPLIT_SEED=4321, the repository's own second seed (experiments/controlled/configs/seed/s4321.env). It sets the order of the fixed rows (anchor permutation seed 4322) and the order inside a batch.",
+    "generator": "UNIFIED_GEN_SEED=4321, passed to the vLLM engine as seed by a one-line patch to gen_service.py. Without it the generator is deterministic: exp01's arms B and C produced identical rounds at policy version 0 (same pass rate and mean length in every round checked), so a second seed with the repository setting alone would repeat seed 1234's first 64 rounds exactly.",
+    "prompt_order": "Unchanged. The generator's prompt order depends only on the pass number (rollout_common.select_prompt_shard), not on any seed, in the repository's own seeds too. Both seeds see the same prompts in the same order.",
+    "seed_check": "The first round of each arm must differ from seed 1234's first round (pass@1 0.21484375, mean response length 437.54). If both are equal, the generator seed did not apply; the outcome is still reported, with that qualifier."
+  },
+
+  "heldout": {
+    "rows": "H = the 256 rows of exp01's held-out set (the last 256 positions of the anchor permutation default_rng((1235, 0)) over 796,175 windows; first row 750026), minus every row that either arm of this experiment consumed as fixed data. Consumed fixed rows are logged per update by the patched hooks. By the permutation for seed 4321 (default_rng((4322, 0))), the first 10,240 draws of arm C hit 2 of the 256 rows and arm B's 2,560 draws hit none; the logged ids decide.",
+    "minimum_rows": 240,
+    "per_row": "For each checkpoint and each row of H: summed nats and response tokens, from the same forward as exp01 (float32 weights, bfloat16 autocast, micro-batches of 8 grouped by length, response-token normalisation, full vocabulary).",
+    "loss": "L(X) = sum of nats over H / sum of tokens over H.",
+    "change": "Delta_X(u) = L(X at u) / L(init) - 1.",
+    "statistic": "D(u) = Delta_B(u) - Delta_C(u), in the same seed.",
+    "bootstrap": "10,000 resamples of the rows of H with replacement, paired across init, B and C, seed 20261111, percentile 95% interval. It covers row sampling only.",
+    "checkpoints_seed_4321": "init, B and C at updates 64, 128 and 160.",
+    "checkpoints_seed_1234": "B and C at updates 128 and 192 from volume irb10-exp01, recomputed per row on H. These were seen in exp01 in aggregate, so they give context and intervals, not a test.",
+    "primary_update": "160 if both arms have weights at 160, else 128. If either arm lacks weights at 128, the check is UNMEASURED.",
+    "threshold": "1.0 percentage point (0.010). Seed 1234 showed about 2.8 points at update 128 and 4.5 points at update 192; the threshold is about a third of the smaller value."
+  },
+
+  "gates": {
+    "G0": {
+      "updates": "each arm reached at least 128 updates",
+      "reuse_max": 1.2,
+      "age": "median age over the updates of complete publish cycles (updates 0 to 127) within 28 to 96, the bound used in exp01. Computed on complete cycles because a partial cycle lowers the median by arithmetic.",
+      "heldout_rows": "H keeps at least 240 rows",
+      "consequence": "If an arm fails updates, reuse or age, G2 for this seed is UNMEASURED. If H falls under 240 rows, the held-out outcome is UNMEASURED."
+    },
+    "G1": "Not re-tested: no probe is run, for budget. In-run effective sample size at measurement points 63 and 127 (ages near 63) is reported only.",
+    "G2_replicate": {
+      "statistic": "R = 1 - L_C / L_B, the exp01 definition: lag KL in nats per response token at the measurement points of complete cycles both arms have (cycles 0 and 1, points 15 to 127), with exp01's prompt bootstrap (10,000 resamples, seed 20261106).",
+      "pass": "R >= 0.20 and 95% lower bound above zero",
+      "partial_cycle": "Points 143 and 159 are a sensitivity check only."
+    }
+  },
+
+  "outcome_labels": {
+    "heldout_primary": {
+      "REPLICATES": "D at the primary update >= 0.010 and its 95% lower bound > 0: arm B loses more held-out loss than arm C in the second seed too.",
+      "NOT_REPLICATED": "the 95% upper bound of D at the primary update < 0.010.",
+      "UNCLEAR": "anything else with G0 passed",
+      "UNMEASURED": "G0 fails for the held-out check"
+    },
+    "G2_replicate": {
+      "PASS": "as above; fixed data slows drift in this seed",
+      "FAIL": "as above; agrees with exp01's ONLY_DILUTES on this measure",
+      "UNMEASURED": "G0 fails on updates, reuse or age"
+    },
+    "reading": "The held-out label is the primary outcome of this experiment. The G2 label says whether seed 4321 agrees with exp01's G2 failure; it does not re-decide exp01's outcome, since G1 is not re-tested."
+  },
+
+  "reported_not_gated": [
+    "Delta_B and Delta_C at every checkpoint with intervals, both seeds",
+    "D at update 128 in seed 4321 against seed 1234 at 128, the like-for-like comparison",
+    "lag KL by age, both seeds",
+    "rollout pass@1 over training from the generator's own rounds",
+    "seconds per update, cost"
+  ],
+
+  "stops": {
+    "hard_usd": 7.0,
+    "in_app_stop_usd": 6.8,
+    "local_guard_usd": 6.8,
+    "per_arm_cap_seconds": 4750,
+    "trainer_deadline": "cap minus 180 s to save and commit, minus 240 s reserved for the held-out pass",
+    "restart_policy": "Each input runs once. If Modal restarts an arm after a preemption, the restarted call records that and returns without training. retries=0 on every function.",
+    "if_short": "If an arm stops before 160, the primary update moves to 128 as stated above, and the shortfall is reported."
+  }
+}

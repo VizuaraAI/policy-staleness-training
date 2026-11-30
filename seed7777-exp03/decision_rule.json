@@ -1,0 +1,127 @@
+{
+  "experiment": "Topic 10 Exp03: third seed of arms B and C (124M model, one A100 40 GB per arm), with a new prompt order, run to 300 updates, held-out loss gated as in Exp02 and successive-policy KL as the drift measure",
+  "written": "2026-11-16, before any Modal function of this experiment ran and before any output of it existed",
+  "source": "exp01/decision_rule.json and its three amendments, exp01/RESULTS.md, exp02-second-seed/decision_rule.json and RESULTS.md, Suchismit's list of next steps (RUNLOG, 13 Nov 2026), QUEUE.md item 15, and the coordinator's brief of 16 Nov 2026 (Raj, 10 Nov: no reframing, keep testing the same question; Raj, 9 Nov: keep the 124M model).",
+  "approval_note": "Written by the background agent. Dr. Raj has not reviewed this file.",
+
+  "question": "The same as Exp01 and Exp02: does a larger share of fixed data reduce policy drift under staleness, or does it only dilute the stale gradient? Exp02 found, in a second seed, that arm B forgets held-out text and arm C does not, and that fixed data did not slow drift. This experiment asks whether both findings hold in a third seed with a different prompt order, and what changes over the full 300 updates.",
+
+  "arms": {
+    "B": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 16},
+    "C": {"publish_interval": 64, "strict": false, "midtraining_rows_per_update": 64}
+  },
+  "common": {
+    "updates": 300,
+    "learning_rate": 1e-05,
+    "puzzles": "Base",
+    "layout": "colocated1",
+    "weights": "controlled/mixed-2.14B, the same revision and checksum as exp01, read from volume irb10-exp01",
+    "settings_kept_from_exp02": "UNIFIED_CHUNK=32, UNIFIED_RECENCY_WINDOW=1, trainer waits for 1 new round of 512 rows, UNIFIED_SAVE_INTERVAL=64, UNIFIED_EVAL_MILESTONE_INTERVAL=0, UNIFIED_MAX_POLICY_AGE_STEPS=0, UNIFIED_STRICT_POLICY_AGE=0, UNIFIED_EVAL_INTERVAL=0, lag measured every 16 updates",
+    "snapshots": "weights at updates 64, 128, 160, 192, 224, 256, 288 and 300, written outside policies/ so generators never see them",
+    "run_mode": "B and C run at the same time on two A100 40 GB containers, as in exp01 and exp02. The app is deployed and each arm is spawned."
+  },
+
+  "seed": {
+    "trainer": "UNIFIED_SPLIT_SEED=7777. It sets the order of the fixed rows (anchor permutation default_rng((7778, 0))) and the order inside a batch.",
+    "generator": "UNIFIED_GEN_SEED=7777, passed to vLLM as its seed by exp02's one-line patch, unchanged.",
+    "prompt_order": "UNIFIED_PROMPT_SEED=7777, read by a new patch to rollout_common.select_prompt_shard: each pass is shuffled with default_rng((7777, pass)) in place of default_rng(pass). Unset, the code is upstream exactly. The same patch writes the chosen prompt indices into every round's manifest, so the order can be checked.",
+    "checks": {
+      "generator_seed_applied": "The first round of each arm differs from the first round of seed 1234 (pass@1 0.21484375, mean response length 437.541015625) and of seed 4321 (pass@1 0.193359375, mean length 436.73828125).",
+      "prompt_order_applied": "The first round's selected_indices equal the first 32 of default_rng((7777, 0)).permutation(n_prompt_rows) and differ from the first 32 of default_rng(0).permutation(n_prompt_rows), which seeds 1234 and 4321 used.",
+      "if_a_check_fails": "The outcome is still reported, with the qualifier that this seed did not change that part of the run."
+    }
+  },
+
+  "heldout": {
+    "rows": "H = the 256 rows of exp01's held-out set (the last 256 positions of default_rng((1235, 0)).permutation(796175); first row 750026), minus every row that either arm of this experiment consumed as fixed data, by the logged fixed-row ids. By the permutation for seed 7777, arm B's 4,800 draws hit 3 of the 256 rows and arm C's 19,200 draws hit 11, so H should keep at least 242 rows; the logged ids decide.",
+    "minimum_rows": 240,
+    "per_row": "Exp01's forward (float32 weights, bfloat16 autocast, micro-batches of 8 grouped by length, response-token normalisation, full vocabulary), summed nats and response tokens per row, as in Exp02.",
+    "loss": "L(X) = sum of nats over H / sum of tokens over H.",
+    "change": "Delta_X(u) = L(X at u) / L(init) - 1.",
+    "statistic": "D(u) = Delta_B(u) - Delta_C(u), in this seed.",
+    "bootstrap": "10,000 resamples of the rows of H with replacement, paired across init, B and C and across updates, seed 20261116, percentile 95% interval. It covers row sampling only; the three seeds are the evidence about run to run variation.",
+    "primary_update": "128. It is the update at which both arms of all three seeds have weights (seed 4321's arm B stopped at 135), so it is the like-for-like replication point. Exp02 also decided at 128.",
+    "threshold": "1.0 percentage point (0.010), the bar of Exp02, unchanged.",
+    "labels": {
+      "REPLICATES": "D(128) >= 0.010 and its 95% lower bound > 0",
+      "NOT_REPLICATED": "the 95% upper bound of D(128) < 0.010",
+      "UNCLEAR": "anything else with G0 passed",
+      "UNMEASURED": "G0 fails for the held-out check, or either arm lacks weights at 128"
+    }
+  },
+
+  "full_length": {
+    "update": "300 if both arms have weights at 300. Otherwise the largest of 288, 256, 224 and 192 at which both arms have weights, named in the result as the late update. If both arms do not reach 192, the full-length reading is UNMEASURED.",
+    "what_it_adds": "Exp01 stopped at 251 and 240 updates and Exp02 at 135 and 160, so no seed has held-out loss at the planned length. The late reading says whether arm C's retention holds for the whole run or only delays forgetting, and whether arm B's forgetting keeps growing.",
+    "gap_label": {
+      "GAP_HOLDS": "D(late) >= 0.010 and its 95% lower bound > 0",
+      "GAP_GONE": "the 95% upper bound of D(late) < 0.010",
+      "GAP_UNCLEAR": "anything else"
+    },
+    "growth_label": {
+      "statistic": "D(late) - D(128), from the same paired resamples",
+      "GROWS": "95% lower bound > 0",
+      "SHRINKS": "95% upper bound < 0",
+      "NO_CHANGE_DETECTED": "the interval includes 0"
+    },
+    "c_retention_label": {
+      "C_NEAR_START": "the 95% upper bound of Delta_C(late) < 0.020",
+      "C_FORGETS": "the 95% lower bound of Delta_C(late) >= 0.010",
+      "C_UNCLEAR": "anything else"
+    }
+  },
+
+  "drift": {
+    "replaces": "The gradient probe of Exp01 is dropped. Drift is measured as the KL between successive published policies, as Suchismit proposed (RUNLOG, 13 Nov).",
+    "measure": "K_X(j) = sum over response tokens of KL(pi_{64j} || pi_{64(j+1)}), full vocabulary, divided by the number of response tokens, on the first 4 rounds (2,048 rows, 128 prompt groups) that arm X's generator sampled from pi_{64j}. pi_0 is the starting checkpoint; pi_64 to pi_256 are the snapshots at those updates, which hold the same weights the trainer published. Numerics are the lag hook's: float32 weights under bfloat16 autocast. Rows sampled from pi_0 are the same in both arms, since they share the seed, the prompts and the starting weights.",
+    "complete_pairs": "(0, 64), (64, 128), (128, 192), (192, 256). The pair (256, 300) covers 44 updates and is a sensitivity check only.",
+    "statistic": "K_X = mean of K_X(j) over the complete pairs both arms have. S = 1 - K_C / K_B.",
+    "bootstrap": "Prompt groups resampled with replacement within each pair and arm, 10,000 draws, seed 20261116, percentile 95% interval.",
+    "readability": {
+      "R1_pairs": "Both arms have at least 2 complete pairs with weights. With fewer, the drift outcome is UNMEASURED. With 2 or 3, S uses the pairs both have and the shortfall is reported.",
+      "R2_rows": "Every pair used has at least 1,000 rows with response tokens.",
+      "R3_visible": "K_B >= 0.0008 nats per token, ten times the age-1 lag KL of exp01 (0.00008), so that drift is far above the trainer-side numerical floor.",
+      "R4_consistent": "For each arm, the median over complete pairs of K_X(j) divided by the in-run lag KL at update 64j + 63 on rows from pi_{64j} lies within 0.5 to 2.0. Both measure the KL from pi_{64j} to weights 63 or 64 updates later on rows from pi_{64j}, so a ratio outside this band means one of the two measurements is wrong.",
+      "if_unreadable": "If R2, R3 or R4 fails, the drift outcome is NOT_READABLE and no claim is made from S."
+    },
+    "labels": {
+      "SLOWS_DRIFT": "S >= 0.20 and its 95% lower bound > 0. Fixed data slows drift by at least the Exp01 bar.",
+      "DOES_NOT_SLOW_DRIFT": "the 95% upper bound of S < 0.20. A slowing of 20% or more is ruled out in this seed; this fits ONLY_DILUTES.",
+      "DRIFT_UNCLEAR": "anything else with R1 to R4 passed",
+      "NOT_READABLE": "R2, R3 or R4 fails",
+      "UNMEASURED": "R1 fails, or G0 fails on updates, reuse or age"
+    }
+  },
+
+  "gates": {
+    "G0": {
+      "updates": "each arm reached at least 128 updates",
+      "reuse_max": 1.2,
+      "age": "median age over updates 0 to 127 within 28 to 96, the bound used in exp01 and exp02",
+      "heldout_rows": "H keeps at least 240 rows",
+      "consequence": "If an arm fails updates, reuse or age, both the held-out and the drift outcomes are UNMEASURED. If H falls under 240 rows, the held-out outcomes are UNMEASURED."
+    }
+  },
+
+  "reported_not_gated": [
+    "Delta_B and Delta_C at every snapshot with intervals",
+    "K_B(j), K_C(j) for every pair, including (256, 300), and S per pair",
+    "the in-run lag KL by age and the Exp02 statistic R = 1 - L_C / L_B over the measurement points of cycles 0 to 3, with exp01's prompt bootstrap (seed 20261106)",
+    "a three-seed summary at update 128: D for seeds 1234, 4321 and 7777 on a common H (exp01's 256 rows minus rows consumed by any arm of seeds 4321 and 7777; seed 1234 draws from the other end of the same permutation and consumes none), their mean, and a row bootstrap that uses the same resampled rows for all three seeds. This covers row sampling only and does not replace the per-seed rule.",
+    "rollout pass@1 over training from the generator's own rounds",
+    "seconds per update, the generator wait, cost"
+  ],
+
+  "stops": {
+    "estimate_usd": "About 10.60: two arms of 300 updates at exp01's 24 to 25 s per update, about 7,500 s each with start-up and the post-training passes, at 0.000706 USD per container second (exp01 and exp02 ledgers matched billing within 1%). At exp02 arm C's 21.6 s it is about 9.6; at the per-arm cap it is about 11.5.",
+    "hard_usd_billed": 12.0,
+    "in_app_stop_usd": 11.6,
+    "in_app_reserve_usd": 0.1,
+    "per_arm_cap_seconds": 8150,
+    "trainer_deadline": "cap minus 180 s to save and commit, minus 270 s for the held-out and KL passes",
+    "local_guard": "Stops the app when max(ledger x 1.01, billed for app irb10-exp03 today) reaches 11.80, when all-app Modal billing for the day reaches 76, when topic 10 (18.43 before this run) would reach 39.50, after 8 failed reads in a row, or when both arms have written their done files and no task runs.",
+    "topic": "Topic 10 had spent about 18.43 before this run; at the hard stop it would be about 30.43, under the 40 cap.",
+    "restart_policy": "Each input runs once. If Modal restarts an arm after a preemption, the restarted call records that and returns without training. retries=0 on every function.",
+    "if_short": "If an arm stops before 300, the late update moves as stated under full_length, and the drift statistic uses the complete pairs both arms have. Nothing is rerun to fill a gap."
+  }
+}

@@ -1,0 +1,70 @@
+diff --git a/src/unified_training/dataset.py b/src/unified_training/dataset.py
+index 677fef9..991e17b 100644
+--- a/src/unified_training/dataset.py
++++ b/src/unified_training/dataset.py
+@@ -80,6 +80,9 @@ def _episode_row(
+         "position_ids": torch.arange(seq_length, dtype=torch.int64),
+         # Preserve the episode-level origin for consumed-row diagnostics.
+         "source_policy_version": torch.tensor(int(_row["policy_version"]), dtype=torch.int64),
++        # exp01: row identity and prompt group, for the per-update consumption log.
++        "source_row_id": torch.tensor(int(round_i) * 1_000_000 + int(ep_i), dtype=torch.int64),
++        "source_group_id": torch.tensor(int(_row["group_id"]), dtype=torch.int64),
+     }
+ 
+ 
+diff --git a/src/unified_training/hf_trainer.py b/src/unified_training/hf_trainer.py
+index 7555043..6305314 100644
+--- a/src/unified_training/hf_trainer.py
++++ b/src/unified_training/hf_trainer.py
+@@ -57,6 +57,7 @@ from unified_training.checkpoint_milestones import (
+     preserve_checkpoint_subset,
+ )
+ from unified_training.dataset import StopRequested, build_eval_dataset, build_unified_datasets, streaming_primary
++from unified_training.exp01_hooks import Exp01Hooks
+ from unified_training.freshness_batch import fetch_fresh_batch
+ from unified_training.hf_checkpoint import (
+     BackgroundCheckpointWriter,
+@@ -417,7 +418,7 @@ def _stack(rows: list[dict], device, trim: bool = True) -> dict[str, torch.Tenso
+     L = trim_length(rows) if trim else seq
+     out = {}
+     for k in rows[0]:
+-        if k == "source_policy_version":
++        if k.startswith("source_"):
+             continue  # CPU provenance, not a model input or loss tensor.
+         v = rows[0][k]
+         if v.dim() >= 1 and v.shape[0] == seq:
+@@ -1473,6 +1474,7 @@ def main() -> None:
+         _, consumed_valid = evaluate(0, consumed_valid)
+     t_log = time.monotonic()
+     paused = False
++    exp01 = Exp01Hooks.from_env(run_dir) if is_rank0 else None
+     while step < train_iters:
+         if collective_stop_requested():
+             # A stop can arrive after the prior iteration's post-update check
+@@ -1491,6 +1493,8 @@ def main() -> None:
+         for g in opt.param_groups:
+             g["lr"] = lr * min((step + 1) / max(warmup, 1), 1.0)
+         base = step * gbs
++        if exp01 is not None:
++            exp01.pace(primary_stream, step, gbs, stop_file, deadline_epoch)
+         if max_policy_age_steps and not strict_policy_age:
+             train_ds.set_trainer_step(step)
+         rl_micro = None
+@@ -1553,6 +1557,8 @@ def main() -> None:
+             rl_micro = group_rows_by_length([r for rows in rl_micro for r in rows], mbs)
+         micro_rows = add_micro + pretrain_micro + rl_micro
+         n_add_micro, n_pretrain_micro = len(add_micro), len(pretrain_micro)
++        if exp01 is not None:
++            exp01.before_update(step, rl_micro, add_micro, model, device, _stack)
+         if sep_sft:
+             sep_sums = separated_anchor_step(
+                 add_micro, rl_micro, ddp=ddp, model=model, opt=opt, device=device, alpha=sep_alpha,
+@@ -1632,6 +1638,8 @@ def main() -> None:
+         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+         opt.step()
+         step += 1
++        if exp01 is not None:
++            exp01.after_update(step, model, tokenizer, float(grad_norm), float(num_acc), float(local_den))
+         if consumed_age_interval and step % consumed_age_interval == 0:
+             age_metrics = consumed_policy_age_metrics(
+                 rl_micro, trainer_step=step - 1, device=device,
